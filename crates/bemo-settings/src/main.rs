@@ -1,6 +1,7 @@
 //! Bemo's settings window: a separate egui process, so its memory is only used while it's open.
 //! Saves `config.toml`, then runs `bemo.exe`, which (single instance) tells the running Bemo to reload.
-//! Look: the Stitch "Bemo Settings — Windows 11 egui" export (four flat cards, #6CB4FF accent).
+//! Look: the Astryx design system, dark mode: its tokens, and its settings-template layout
+//! (titled sections, rows of label + description with the control on the right).
 
 #![windows_subsystem = "windows"]
 
@@ -19,23 +20,32 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2
 
 const TITLE: &str = "Bemo Settings";
 
-// Stitch design tokens.
-const ACCENT: Color32 = Color32::from_rgb(0x6C, 0xB4, 0xFF);
-const ON_ACCENT: Color32 = Color32::from_rgb(0x00, 0x1D, 0x36);
-const ACCENT_CONTAINER: Color32 = Color32::from_rgb(0x18, 0x32, 0x4C);
-const ON_ACCENT_CONTAINER: Color32 = Color32::from_rgb(0xD1, 0xE4, 0xFF);
-const WINDOW: Color32 = Color32::from_rgb(0x19, 0x1C, 0x20);
-const BAR: Color32 = Color32::from_rgb(0x14, 0x17, 0x1A);
-const SURFACE: Color32 = Color32::from_rgb(0x20, 0x24, 0x2A);
-const RAISED: Color32 = Color32::from_rgb(0x28, 0x2D, 0x34);
-const HOVER: Color32 = Color32::from_rgb(0x30, 0x36, 0x3F);
-const TEXT: Color32 = Color32::from_rgb(0xEF, 0xF0, 0xF7);
-const MUTED: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xA8);
-const STROKE: Color32 = Color32::from_rgb(0x34, 0x3A, 0x44);
-const STROKE_STRONG: Color32 = Color32::from_rgb(0x45, 0x4C, 0x58);
-const WARNING: Color32 = Color32::from_rgb(0xFC, 0xBB, 0x41);
-const WARNING_CONTAINER: Color32 = Color32::from_rgb(0x33, 0x26, 0x10);
-const ON_WARNING_CONTAINER: Color32 = Color32::from_rgb(0xFF, 0xDE, 0xAB);
+// Astryx Core dark tokens. Translucent ones are pre-blended over the card surface: egui has no CSS alpha stack.
+const ACCENT: Color32 = Color32::from_rgb(0x01, 0x71, 0xE3); // --color-accent
+const ON_ACCENT: Color32 = Color32::WHITE; // --color-on-accent
+const ACCENT_TEXT: Color32 = Color32::from_rgb(0x3E, 0x9E, 0xFB); // --color-text-accent
+const ACCENT_CONTAINER: Color32 = Color32::from_rgb(0x17, 0x38, 0x5A); // --color-accent-muted
+const ON_ACCENT_CONTAINER: Color32 = Color32::from_rgb(0xAF, 0xD7, 0xFF); // --color-text-blue
+const WINDOW: Color32 = Color32::from_rgb(0x11, 0x11, 0x12); // --color-background-body
+const BAR: Color32 = Color32::from_rgb(0x18, 0x18, 0x1A);
+const SURFACE: Color32 = Color32::from_rgb(0x1F, 0x1F, 0x22); // --color-background-card
+const RAISED: Color32 = Color32::from_rgb(0x28, 0x29, 0x2C); // --color-background-popover
+const HOVER: Color32 = Color32::from_rgb(0x33, 0x34, 0x37); // popover + --color-overlay-hover
+const TEXT: Color32 = Color32::from_rgb(0xDF, 0xE2, 0xE5); // --color-text-primary
+const MUTED: Color32 = Color32::from_rgb(0xB0, 0xB5, 0xBB); // --color-text-secondary
+const STROKE: Color32 = Color32::from_rgb(0x34, 0x34, 0x37); // --color-border
+const STROKE_STRONG: Color32 = Color32::from_rgb(0x49, 0x4D, 0x53); // --color-border-emphasized
+const CONTROL: Color32 = Color32::from_rgb(0x66, 0x6A, 0x70); // --color-border-control
+const WARNING: Color32 = Color32::from_rgb(0xFB, 0xCE, 0x03); // --color-text-warning
+const WARNING_CONTAINER: Color32 = Color32::from_rgb(0x50, 0x40, 0x1A); // --color-warning-muted
+const ON_WARNING_CONTAINER: Color32 = WARNING; // --color-on-warning-muted
+
+// --radius-inner / -element / -container and --size-element-sm / -md.
+const R_INNER: u8 = 4;
+const R_ELEMENT: u8 = 8;
+const R_CONTAINER: u8 = 12;
+const H_SM: f32 = 28.0;
+const H_MD: f32 = 32.0;
 
 const TOGGLES: [(&str, Icon); 5] = [
     ("Wi-Fi", Icon::Wifi),
@@ -167,41 +177,42 @@ impl eframe::App for App {
         self.record();
 
         egui::Panel::bottom("footer")
-            .exact_size(52.0)
-            .frame(egui::Frame::new().fill(BAR).stroke(Stroke::new(1.0, STROKE)).inner_margin(Margin::symmetric(16, 0)))
+            .exact_size(FOOTER)
+            .frame(egui::Frame::new().fill(BAR).stroke(Stroke::new(1.0, STROKE)).inner_margin(Margin::symmetric(20, 0)))
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if button(ui, "Save", true, vec2(72.0, 32.0)).clicked() {
+                    if button(ui, "Save", true, vec2(72.0, H_MD)).clicked() {
                         match self.save() {
                             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             Err(e) => self.error = Some(e),
                         }
                     }
-                    if button(ui, "Cancel", false, vec2(80.0, 32.0)).clicked() {
+                    if button(ui, "Cancel", false, vec2(80.0, H_MD)).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     if let Some(e) = &self.error {
-                        ui.label(text(e, 11.0, WARNING));
+                        ui.label(text(e, 12.0, WARNING));
                     }
                 });
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(WINDOW).inner_margin(Margin::same(16)))
+            .frame(egui::Frame::new().fill(WINDOW).inner_margin(Margin::symmetric(20, 16)))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                card(ui, |ui| self.trigger_card(ui));
-                card(ui, |ui| self.disk_card(ui));
-                card(ui, |ui| self.toggles_card(ui));
-                card(ui, |ui| {
+                section(ui, "Activation", None, |ui| self.trigger_card(ui));
+                section(ui, "Disk", None, |ui| self.disk_card(ui));
+                let on = self.cfg.toggles.iter().filter(|t| **t).count();
+                section(ui, "Quick toggles", Some(format!("{on} of 5 shown")), |ui| self.toggles_card(ui));
+                section(ui, "System", None, |ui| {
                     row(ui, |ui| {
-                        ui.label(strong("Start with Windows"));
+                        labeled(ui, "Start with Windows", "Launch Bemo when you sign in");
                         right(ui, |ui| switch(ui, &mut self.autostart));
                     })
                 });
                 // Size the window to its content: no empty band, and room for the warning banner when it shows.
-                let want = ui.min_rect().bottom() + 16.0 + 52.0;
+                let want = ui.min_rect().bottom() + 16.0 + FOOTER;
                 let have = ctx.input(|i| i.viewport().inner_rect).map_or(want, |r| r.height());
                 if (want - have).abs() > 0.5 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(520.0, want)));
@@ -214,9 +225,9 @@ impl App {
     fn trigger_card(&mut self, ui: &mut Ui) {
         let warning = if self.recording { None } else { self.warning() };
         row(ui, |ui| {
-            ui.label(strong("Shortcut"));
+            labeled(ui, "Shortcut", "Opens the disk from any app");
             right(ui, |ui| {
-                if button(ui, if self.recording { "Stop" } else { "Record" }, false, vec2(0.0, 28.0)).clicked() {
+                if button(ui, if self.recording { "Stop" } else { "Record" }, false, vec2(0.0, H_SM)).clicked() {
                     self.recording = !self.recording;
                 }
                 if self.recording {
@@ -236,28 +247,21 @@ impl App {
                 Mode::Toggle => "Press once to open, again to close",
                 Mode::Both => "Tap to toggle, hold to peek",
             };
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(strong("Activation mode"));
-                ui.label(text(hint, 11.0, MUTED));
-            });
+            labeled(ui, "Activation mode", hint);
             right(ui, |ui| segmented(ui, &mut self.cfg.mode));
         });
     }
 
     fn disk_card(&mut self, ui: &mut Ui) {
         row(ui, |ui| {
-            ui.label(strong("Disk size"));
+            labeled(ui, "Size", "Diameter on screen");
             right(ui, |ui| {
-                ui.add_sized([56.0, 16.0], egui::Label::new(mono(&format!("{}px", self.cfg.size), TEXT)));
-                slider(ui, &mut self.cfg.size, 160, 600, 10, 192.0);
+                ui.add_sized([52.0, 16.0], egui::Label::new(mono(&format!("{}px", self.cfg.size), TEXT)));
+                slider(ui, &mut self.cfg.size, 160, 600, 10, 180.0);
             });
         });
         divider(ui);
-        row(ui, |ui| {
-            ui.label(strong("Scroll step sizes"));
-            right(ui, |ui| ui.label(text("Mouse wheel per tick", 11.0, MUTED)));
-        });
+        row(ui, |ui| labeled(ui, "Scroll steps", "How far one mouse-wheel tick moves each control"));
         ui.columns(3, |cols| {
             let fields = [
                 ("Volume", "1–25%", "%", &mut self.cfg.volume_step, 25),
@@ -271,13 +275,9 @@ impl App {
     }
 
     fn toggles_card(&mut self, ui: &mut Ui) {
-        row(ui, |ui| {
-            ui.label(strong("Quick toggles on disk"));
-            let on = self.cfg.toggles.iter().filter(|t| **t).count();
-            right(ui, |ui| ui.label(mono(&format!("{on} of 5 shown"), MUTED)));
-        });
+        ui.label(text("Shown around the disk. Click to turn one on or off.", 12.0, MUTED));
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
             for (i, (label, icon)) in TOGGLES.into_iter().enumerate() {
                 chip(ui, label, icon, &mut self.cfg.toggles[i]);
             }
@@ -287,22 +287,43 @@ impl App {
 
 // ---- Layout helpers ----
 
-fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+const FOOTER: f32 = 56.0;
+
+/// A section heading (with an optional note on the right) over a card, like Astryx's settings template.
+fn section(ui: &mut Ui, title: &str, note: Option<String>, add: impl FnOnce(&mut Ui)) {
+    if ui.min_rect().height() > 0.0 {
+        ui.add_space(8.0); // --spacing-4 between sections, with the 8 px item spacing
+    }
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).family(FontFamily::Name("semibold".into())).size(14.0).color(TEXT));
+        if let Some(note) = note {
+            right(ui, |ui| ui.label(text(&note, 12.0, MUTED)));
+        }
+    });
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, STROKE))
-        .corner_radius(12)
+        .corner_radius(R_CONTAINER)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 10.0;
             add(ui);
         });
 }
 
-/// A full-width row with its content vertically centered, at least 28 px tall.
+/// A full-width row with its content vertically centered, at least --size-element-md tall.
 fn row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) {
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), add);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), H_MD), egui::Layout::left_to_right(egui::Align::Center), add);
+}
+
+/// A row's label in primary text over its description in secondary text.
+fn labeled(ui: &mut Ui, title: &str, hint: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(strong(title));
+        ui.label(text(hint, 12.0, MUTED));
+    });
 }
 
 fn right<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) {
@@ -334,7 +355,7 @@ fn button(ui: &mut Ui, label: &str, primary: bool, size: egui::Vec2) -> egui::Re
     let b = egui::Button::new(label)
         .fill(if primary { ACCENT } else { RAISED })
         .stroke(if primary { Stroke::NONE } else { Stroke::new(1.0, STROKE_STRONG) })
-        .corner_radius(6)
+        .corner_radius(R_ELEMENT)
         .min_size(size);
     ui.add(b)
 }
@@ -344,7 +365,7 @@ fn keycaps(ui: &mut Ui, hotkey: &str, conflict: bool) {
     egui::Frame::new()
         .fill(WINDOW)
         .stroke(Stroke::new(1.0, if conflict { WARNING } else { STROKE }))
-        .corner_radius(6)
+        .corner_radius(R_ELEMENT)
         .inner_margin(Margin::symmetric(4, 2))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -353,12 +374,12 @@ fn keycaps(ui: &mut Ui, hotkey: &str, conflict: bool) {
                 let keys: Vec<&str> = hotkey.split('+').map(str::trim).collect();
                 for (i, key) in keys.iter().rev().enumerate() {
                     if i > 0 {
-                        ui.label(text("+", 11.0, MUTED));
+                        ui.label(text("+", 12.0, MUTED));
                     }
                     egui::Frame::new()
                         .fill(RAISED)
                         .stroke(Stroke::new(1.0, STROKE_STRONG))
-                        .corner_radius(4)
+                        .corner_radius(R_INNER)
                         .inner_margin(Margin::symmetric(6, 1))
                         .show(ui, |ui| ui.label(mono(key, TEXT)));
                 }
@@ -370,12 +391,12 @@ fn recording_pill(ui: &mut Ui) {
     egui::Frame::new()
         .fill(ACCENT_CONTAINER)
         .stroke(Stroke::new(1.0, ACCENT))
-        .corner_radius(6)
+        .corner_radius(R_ELEMENT)
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 // Right to left (see `keycaps`): Esc hint, text, dot.
-                ui.label(text("Esc", 11.0, ACCENT));
+                ui.label(text("Esc", 12.0, ACCENT_TEXT));
                 ui.label(mono("Press keys…", ON_ACCENT_CONTAINER));
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4.0, ACCENT);
@@ -386,15 +407,15 @@ fn recording_pill(ui: &mut Ui) {
 fn banner(ui: &mut Ui, message: &str) {
     egui::Frame::new()
         .fill(WARNING_CONTAINER)
-        .stroke(Stroke::new(1.0, WARNING))
-        .corner_radius(6)
+        .stroke(Stroke::NONE)
+        .corner_radius(R_ELEMENT)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                 paint_icon(ui, r, Icon::Warning, WARNING);
-                ui.label(text(message, 11.0, ON_WARNING_CONTAINER));
+                ui.label(text(message, 12.0, ON_WARNING_CONTAINER));
             });
         });
 }
@@ -404,7 +425,7 @@ fn segmented(ui: &mut Ui, mode: &mut Mode) {
     egui::Frame::new()
         .fill(WINDOW)
         .stroke(Stroke::new(1.0, STROKE))
-        .corner_radius(6)
+        .corner_radius(R_ELEMENT)
         .inner_margin(2)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -413,11 +434,11 @@ fn segmented(ui: &mut Ui, mode: &mut Mode) {
                 for (m, name) in [(Mode::Both, "Both"), (Mode::Toggle, "Toggle"), (Mode::Hold, "Hold")] {
                     let on = *mode == m;
                     let font = if on { FontFamily::Name("semibold".into()) } else { FontFamily::Proportional };
-                    let label = egui::RichText::new(name).family(font).size(11.5).color(if on { TEXT } else { MUTED });
+                    let label = egui::RichText::new(name).family(font).size(12.5).color(if on { TEXT } else { MUTED });
                     let b = egui::Button::new(label)
-                        .fill(if on { HOVER } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(4)
+                        .fill(if on { RAISED } else { Color32::TRANSPARENT })
+                        .stroke(if on { Stroke::new(1.0, STROKE_STRONG) } else { Stroke::NONE })
+                        .corner_radius(R_INNER)
                         .min_size(vec2(48.0, 24.0));
                     if ui.add(b).clicked() {
                         *mode = m;
@@ -441,7 +462,7 @@ fn slider(ui: &mut Ui, value: &mut u32, min: u32, max: u32, step: u32, width: f3
     let x = egui::lerp(x0..=x1, t);
     let y = rect.center().y;
     let p = ui.painter();
-    p.rect_filled(Rect::from_min_max(pos2(rect.left(), y - 2.0), pos2(rect.right(), y + 2.0)), 2.0, HOVER);
+    p.rect_filled(Rect::from_min_max(pos2(rect.left(), y - 2.0), pos2(rect.right(), y + 2.0)), 2.0, STROKE_STRONG);
     p.rect_filled(Rect::from_min_max(pos2(rect.left(), y - 2.0), pos2(x, y + 2.0)), 2.0, ACCENT);
     let hot = resp.hovered() || resp.dragged();
     p.circle(pos2(x, y), r, ACCENT, Stroke::new(if hot { 2.0 } else { 3.0 }, SURFACE));
@@ -452,20 +473,20 @@ fn stepper(ui: &mut Ui, label: &str, range: &str, unit: &str, value: &mut u32, m
     egui::Frame::new()
         .fill(WINDOW)
         .stroke(Stroke::new(1.0, STROKE))
-        .corner_radius(6)
+        .corner_radius(R_ELEMENT)
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
-                ui.label(text(label, 11.0, MUTED));
-                right(ui, |ui| ui.label(text(range, 11.0, MUTED)));
+                ui.label(text(label, 12.0, MUTED));
+                right(ui, |ui| ui.label(text(range, 12.0, MUTED)));
             });
             let row = egui::Layout::left_to_right(egui::Align::Center);
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), row, |ui| {
                 // No button padding: the 24 px squares must stay 24 px, or the three steppers overflow the card.
                 ui.spacing_mut().button_padding = vec2(0.0, 0.0);
                 let small = |ui: &mut Ui, s: &str| {
-                    let b = egui::Button::new(text(s, 13.0, TEXT)).fill(RAISED).stroke(Stroke::new(1.0, STROKE)).corner_radius(4);
+                    let b = egui::Button::new(text(s, 13.0, TEXT)).fill(RAISED).stroke(Stroke::new(1.0, STROKE_STRONG)).corner_radius(R_INNER);
                     ui.add_sized([24.0, 24.0], b).clicked()
                 };
                 if small(ui, "−") {
@@ -480,11 +501,10 @@ fn stepper(ui: &mut Ui, label: &str, range: &str, unit: &str, value: &mut u32, m
         });
 }
 
-/// A toggle chip: icon + label; raised and bright when on, flat and muted when off.
+/// A toggle chip: icon + label; accent-tinted when on, outlined and muted when off.
 fn chip(ui: &mut Ui, label: &str, icon: Icon, on: &mut bool) {
-    let color = if *on { TEXT } else { MUTED };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(11.5), color);
-    let size = vec2(10.0 + 16.0 + 8.0 + galley.size().x + 10.0, 28.0);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.5), Color32::PLACEHOLDER);
+    let size = vec2(8.0 + 16.0 + 6.0 + galley.size().x + 10.0, H_SM);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -492,16 +512,16 @@ fn chip(ui: &mut Ui, label: &str, icon: Icon, on: &mut bool) {
     }
     let state = *on;
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, state, label));
-    let (fill, border) = match (*on, resp.hovered()) {
-        (true, _) => (RAISED, STROKE_STRONG),
-        (false, true) => (Color32::TRANSPARENT, STROKE_STRONG),
-        (false, false) => (Color32::TRANSPARENT, STROKE),
+    let (fill, border, fg, icon_fg) = match (*on, resp.hovered()) {
+        (true, _) => (ACCENT_CONTAINER, ACCENT, ON_ACCENT_CONTAINER, ACCENT_TEXT),
+        (false, true) => (HOVER, CONTROL, TEXT, TEXT),
+        (false, false) => (Color32::TRANSPARENT, STROKE_STRONG, MUTED, MUTED),
     };
     let p = ui.painter();
-    p.rect(rect, 6.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 10.0 + 8.0, rect.center().y), vec2(16.0, 16.0));
-    paint_icon(ui, icon_rect, icon, color);
-    ui.painter().galley(pos2(icon_rect.right() + 8.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    p.rect(rect, f32::from(R_ELEMENT), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 8.0 + 8.0, rect.center().y), vec2(16.0, 16.0));
+    paint_icon(ui, icon_rect, icon, icon_fg);
+    ui.painter().galley(pos2(icon_rect.right() + 6.0, rect.center().y - galley.size().y / 2.0), galley, fg);
 }
 
 /// Windows 11 style on/off switch.
@@ -519,7 +539,7 @@ fn switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     if *on {
         p.rect_filled(rect, r, ACCENT);
     } else {
-        p.rect(rect, r, RAISED, Stroke::new(1.0, STROKE_STRONG), StrokeKind::Inside);
+        p.rect(rect, r, RAISED, Stroke::new(1.0, CONTROL), StrokeKind::Inside);
     }
     let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
     p.circle_filled(pos2(x, rect.center().y), 6.0, if *on { ON_ACCENT } else { MUTED });
@@ -630,7 +650,7 @@ fn style(ctx: &egui::Context) {
         for (state, fill) in [(&mut w.inactive, RAISED), (&mut w.hovered, HOVER), (&mut w.active, HOVER), (&mut w.open, RAISED)] {
             state.bg_fill = fill;
             state.weak_bg_fill = fill;
-            state.corner_radius = CornerRadius::same(6);
+            state.corner_radius = CornerRadius::same(R_ELEMENT);
             state.fg_stroke.color = TEXT;
             state.expansion = 0.0;
         }
