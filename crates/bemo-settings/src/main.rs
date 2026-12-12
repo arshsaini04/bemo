@@ -77,7 +77,9 @@ fn main() -> eframe::Result {
             .with_title(TITLE)
             .with_inner_size([520.0, 520.0]) // the height is fitted to the content on the first frame
             .with_resizable(false)
-            .with_maximize_button(false),
+            .with_maximize_button(false)
+            // Raw 64x64 RGBA from assets/make-icon.ps1: eframe is built without a PNG decoder.
+            .with_icon(egui::IconData { rgba: include_bytes!("../../../assets/icon-64.rgba").to_vec(), width: 64, height: 64 }),
         ..Default::default()
     };
     eframe::run_native(TITLE, options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))

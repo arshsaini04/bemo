@@ -23,6 +23,7 @@ LicenseFile=..\LICENSE
 OutputDir=..\dist
 OutputBaseFilename=BemoSetup-{#AppVersion}
 UninstallDisplayIcon={app}\bemo.exe
+SetupIconFile=..\assets\bemo.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

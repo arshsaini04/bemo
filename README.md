@@ -1,3 +1,5 @@
+<img src="assets/icon-256.png" width="96" alt="Bemo icon">
+
 # bemo
 
 A tiny circular media and quick-control overlay for Windows. Press a hotkey and a frosted-glass disk opens under your mouse pointer, on top of everything. From there you can play or pause, skip tracks, seek, change the volume and brightness, and toggle Wi-Fi, Bluetooth, speaker mute and mic mute without leaving the app you're in.

@@ -1,6 +1,7 @@
 //! System tray icon and its context menu.
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -13,6 +14,19 @@ pub const ID_PAUSE: usize = 102;
 pub const ID_AUTOSTART: usize = 103;
 pub const ID_QUIT: usize = 104;
 
+/// The exe's own icon (resource 1, see build.rs) at the small-icon size, so the tray isn't a blurry
+/// downscale. LR_SHARED: the system caches it, so repeated calls don't leak and it is never destroyed.
+fn icon() -> HICON {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        LoadImageW(Some(hinst.into()), PCWSTR(1 as _), IMAGE_ICON, cx, cy, LR_SHARED)
+            .map(|h| HICON(h.0))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
+    }
+}
+
 fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut n = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -20,7 +34,7 @@ fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: icon(),
         ..Default::default()
     };
     let tip: Vec<u16> = "Bemo".encode_utf16().collect();
