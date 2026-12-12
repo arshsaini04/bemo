@@ -10,9 +10,8 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PWSTR, Result, RuntimeType, w};
+use windows::core::{HSTRING, PWSTR, Result, RuntimeType};
 
 use crate::overlay::View;
 
@@ -23,6 +22,15 @@ pub const SESSIONS: usize = 0;
 pub const TRACK: usize = 1;
 /// Playback state or position changed.
 pub const TICK: usize = 2;
+/// A title and thumbnail fetched off the UI thread; lparam is a `Box<Fetched>`.
+pub const ART: usize = 3;
+
+/// What `read_track`'s pool-thread fetch found. `None` fields mean the read failed.
+struct Fetched {
+    req: u32,
+    title: Option<String>,
+    art: Option<Vec<u8>>,
+}
 
 /// Set while the disk is open. Playback/timeline events are dropped otherwise,
 /// so a hidden Bemo isn't woken every time a browser reports its position.
@@ -44,6 +52,10 @@ pub struct Media {
     subs: Vec<(Session, [i64; 3])>,
     /// The session the user cycled to; `None` follows Windows' current one.
     pick: Option<HSTRING>,
+    /// The session shown, re-picked only on session/track events (see `refresh_session`).
+    current: Option<Session>,
+    /// Id of the newest art fetch; older ones that finish late are dropped.
+    art_req: u32,
     count: usize,
     index: usize,
     playing: bool,
@@ -115,6 +127,8 @@ impl Media {
             hwnd,
             subs: Vec::new(),
             pick: None,
+            current: None,
+            art_req: 0,
             count: 0,
             index: 0,
             playing: false,
@@ -130,14 +144,25 @@ impl Media {
             changing: false,
             skipped_at: None,
         };
-        m.on_event(SESSIONS);
+        m.on_event(SESSIONS, LPARAM(0));
         Ok(m)
     }
 
-    /// Handles a `WM_APP_MEDIA` with the given wparam.
-    pub fn on_event(&mut self, kind: usize) {
+    /// Handles a `WM_APP_MEDIA` with the given wparam and lparam.
+    pub fn on_event(&mut self, kind: usize, lparam: LPARAM) {
+        if kind == ART {
+            // SAFETY: only `read_track`'s fetch posts ART, with a leaked `Box<Fetched>`.
+            let f = unsafe { Box::from_raw(lparam.0 as *mut Fetched) };
+            if f.req == self.art_req {
+                self.apply(*f);
+            }
+            return;
+        }
         if kind == SESSIONS {
             self.subscribe();
+        }
+        if kind != TICK {
+            self.refresh_session();
         }
         let r = if kind == TICK { self.read_state().map(|_| ()) } else { self.read_track() };
         if let Err(e) = r {
@@ -167,20 +192,45 @@ impl Media {
         }
     }
 
-    /// The session shown: the one cycled to, else Windows' current one, else the first.
-    fn session(&mut self) -> Option<Session> {
-        let list: Vec<Session> = self.mgr.GetSessions().ok()?.into_iter().collect();
-        self.count = list.len();
-        let current = self.mgr.GetCurrentSession().ok().and_then(|c| c.SourceAppUserModelId().ok());
-        let want = self.pick.clone().or(current);
-        let i = list.iter().position(|s| s.SourceAppUserModelId().ok() == want).unwrap_or(0);
-        self.index = i;
-        list.into_iter().nth(i)
+    /// Picks the session shown (the one cycled to, else Windows' current one, else the first) and
+    /// caches it in `current`. Each pick is a few cross-process calls, so it runs only on events.
+    fn refresh_session(&mut self) -> Option<Session> {
+        let picked = (|| {
+            let list: Vec<Session> = self.mgr.GetSessions().ok()?.into_iter().collect();
+            self.count = list.len();
+            let current = self.mgr.GetCurrentSession().ok().and_then(|c| c.SourceAppUserModelId().ok());
+            let want = self.pick.clone().or(current);
+            let i = list.iter().position(|s| s.SourceAppUserModelId().ok() == want).unwrap_or(0);
+            self.index = i;
+            list.into_iter().nth(i)
+        })();
+        self.current = picked;
+        if self.current.is_none() {
+            self.count = 0;
+        }
+        self.current.clone()
+    }
+
+    /// Runs `f` on the shown session; if that fails (the player closed since), re-picks once and retries.
+    /// `None` when there is no session at all.
+    fn on_session<T>(&mut self, f: impl Fn(&Session) -> Result<T>) -> Option<Result<T>> {
+        let r = f(self.current.as_ref()?);
+        if r.is_ok() {
+            return Some(r);
+        }
+        Some(f(&self.refresh_session()?))
     }
 
     /// Playback state and position only: synchronous and cheap.
     fn read_state(&mut self) -> Result<Option<Session>> {
-        let Some(s) = self.session() else {
+        self.read_state_once().or_else(|_| {
+            self.refresh_session();
+            self.read_state_once()
+        })
+    }
+
+    fn read_state_once(&mut self) -> Result<Option<Session>> {
+        let Some(s) = self.current.clone() else {
             self.playing = false;
             self.can_next = false;
             self.can_prev = false;
@@ -207,17 +257,38 @@ impl Media {
         Ok(Some(s))
     }
 
-    /// State plus the thumbnail, which needs a few async round trips.
+    /// State now, then the title and thumbnail. Those take a few async round trips (100+ ms in some
+    /// players), so they're read on a pool thread and come back as an `ART` message.
     fn read_track(&mut self) -> Result<()> {
         self.skipped_at = None; // the new track arrived
         let Some(s) = self.read_state()? else {
             return Ok(());
         };
-        let props = s.TryGetMediaPropertiesAsync().and_then(|p| p.join());
-        // Kept when nothing is playing, like the art, so the idle disk names the last track.
-        self.title = props.as_ref().map(caption).unwrap_or_default();
-        match props.and_then(|p| read_art(&p)) {
-            Ok(bytes) if !bytes.is_empty() => {
+        self.art_req = self.art_req.wrapping_add(1);
+        let (req, hwnd) = (self.art_req, self.hwnd);
+        s.TryGetMediaPropertiesAsync()?.when(move |props| {
+            let props = props.ok();
+            let f = Box::new(Fetched {
+                req,
+                title: props.as_ref().map(caption),
+                art: props.as_ref().and_then(|p| read_art(p).ok()),
+            });
+            let p = Box::into_raw(f);
+            unsafe {
+                if PostMessageW(Some(HWND(hwnd as _)), WM_APP_MEDIA, WPARAM(ART), LPARAM(p as isize)).is_err() {
+                    drop(Box::from_raw(p)); // window gone: nobody will free it
+                }
+            }
+        })
+    }
+
+    fn apply(&mut self, f: Fetched) {
+        // Kept when the read fails, and when nothing is playing, so the idle disk names the last track.
+        if let Some(t) = f.title {
+            self.title = t;
+        }
+        match f.art {
+            Some(bytes) if !bytes.is_empty() => {
                 self.has_art = true;
                 if bytes != self.art {
                     self.art = bytes;
@@ -227,7 +298,6 @@ impl Media {
             // No thumbnail (yet): Spotify and browsers often send it in a second event.
             _ => self.has_art = false,
         }
-        Ok(())
     }
 
     /// Current position in ticks, extrapolated from the last report while playing.
@@ -259,15 +329,15 @@ impl Media {
     }
 
     pub fn toggle(&mut self) {
-        match self.session() {
-            Some(s) => fire(s.TryTogglePlayPauseAsync()),
+        match self.on_session(|s| s.TryTogglePlayPauseAsync()) {
+            Some(r) => fire(r),
             None => media_key(VK_MEDIA_PLAY_PAUSE),
         }
     }
 
     pub fn skip(&mut self, next: bool) {
-        if let Some(s) = self.session() {
-            fire(if next { s.TrySkipNextAsync() } else { s.TrySkipPreviousAsync() });
+        if let Some(r) = self.on_session(|s| if next { s.TrySkipNextAsync() } else { s.TrySkipPreviousAsync() }) {
+            fire(r);
             self.skipped_at = Some(now());
         }
     }
@@ -279,13 +349,13 @@ impl Media {
         if n > 1 {
             let next = list.GetAt(((self.index + 1) % n) as u32).ok();
             self.pick = next.and_then(|s| s.SourceAppUserModelId().ok());
-            self.on_event(TRACK);
+            self.on_event(TRACK, LPARAM(0));
         }
     }
 
     /// The shown player's app id (see `open_app`).
     pub fn app_id(&mut self) -> Option<String> {
-        self.session()?.SourceAppUserModelId().ok().map(|s| s.to_string_lossy())
+        self.on_session(|s| s.SourceAppUserModelId())?.ok().map(|s| s.to_string_lossy())
     }
 
     /// Forgets the cycled-to session, so the next show follows Windows' current one.
@@ -312,8 +382,8 @@ impl Media {
             return;
         }
         let pos = pos.clamp(start, end);
-        if let Some(s) = self.session() {
-            fire(s.TryChangePlaybackPositionAsync(pos));
+        if let Some(r) = self.on_session(|s| s.TryChangePlaybackPositionAsync(pos)) {
+            fire(r);
             // Move the ring now; the app's own timeline event confirms it later.
             if let Some(t) = &mut self.timeline {
                 t.2 = pos;
@@ -392,10 +462,7 @@ pub fn open_app(id: &str) {
     }
     // "x.exe" ids go through App Paths; everything else is an AUMID in the Apps folder.
     let target = if id.to_ascii_lowercase().ends_with(".exe") { id.to_string() } else { format!("shell:AppsFolder\\{id}") };
-    let r = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
-    if r.0 as isize <= 32 {
-        crate::log(&format!("couldn't open player {id}"));
-    }
+    crate::shell_open(HSTRING::from(target));
 }
 
 #[cfg(test)]

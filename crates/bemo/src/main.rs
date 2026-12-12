@@ -11,10 +11,11 @@ mod tray;
 mod volume;
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
@@ -50,6 +51,10 @@ const WM_APP_OPEN_SYSTEM: u32 = WM_APP + 6;
 const DIM_ALPHA: u8 = 70;
 /// Steps the dim layer's fade; runs only for the length of a show or hide animation.
 const DIM_TIMER: usize = 4;
+/// One-shot: writes the brightness the wheel asked for, so a fast scroll costs one slow DDC write, not one per notch.
+const BRIGHT_TIMER: usize = 5;
+/// Set while the "couldn't register" box is up, so a reload during it doesn't stack a second one.
+static WARNING_OPEN: AtomicBool = AtomicBool::new(false);
 
 struct App {
     hwnd: Cell<HWND>,
@@ -62,6 +67,10 @@ struct App {
     paused: Cell<bool>,
     visible: Cell<bool>,
     pressed_at: Cell<u64>,
+    /// Cursor (screen) when the disk opened: a hold-mode release only presses a button after the pointer moved.
+    shown_at: Cell<POINT>,
+    /// Wheel delta below one notch, carried over so touchpads' small deltas add up.
+    wheel: Cell<i32>,
     /// Device objects kept across shows (see `overlay::Gpu`).
     gpu: RefCell<Option<overlay::Gpu>>,
     /// Lives from show until the hide animation ends.
@@ -89,6 +98,8 @@ thread_local! {
         paused: Cell::new(false),
         visible: Cell::new(false),
         pressed_at: Cell::new(0),
+        shown_at: Cell::new(POINT { x: 0, y: 0 }),
+        wheel: Cell::new(0),
         gpu: RefCell::new(None),
         renderer: RefCell::new(None),
         hover: Cell::new(Hit::None),
@@ -206,23 +217,25 @@ fn reload() {
         let hwnd = a.hwnd.get();
         hotkey::unregister(hwnd);
         let cfg = config::load();
-        let hk = hotkey::parse(&cfg.hotkey);
+        // A Shift-only shortcut like Shift+A would swallow that character in every app.
+        let hk = hotkey::parse(&cfg.hotkey).filter(keys::typing_safe);
         a.hotkey.set(hk);
         overlay::set_toggles(cfg.toggles);
-        *a.cfg.borrow_mut() = cfg.clone();
+        *a.cfg.borrow_mut() = cfg;
         if a.paused.get() {
             return;
         }
         let ok = hk.is_some_and(|hk| hotkey::register(hwnd, hk));
-        if !ok {
+        if !ok && !WARNING_OPEN.swap(true, Ordering::Relaxed) {
             let text = HSTRING::from(format!(
-                "Couldn't register the shortcut \"{}\".\n\nIt may be invalid or already used by another app. \
-                 Edit it via Settings in the tray menu.",
-                cfg.hotkey
+                "Couldn't register the shortcut \"{}\".\n\nIt may be invalid, already used by another app, \
+                 or Shift-only (which would block typing). Edit it via Settings in the tray menu.",
+                a.cfg.borrow().hotkey
             ));
             unsafe {
                 MessageBoxW(Some(hwnd), &text, w!("Bemo"), MB_OK | MB_ICONWARNING);
             }
+            WARNING_OPEN.store(false, Ordering::Relaxed);
         }
     });
 }
@@ -234,6 +247,23 @@ pub fn log(line: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{line}");
     }
+}
+
+/// ShellExecute on its own STA thread: shell handlers (`ms-settings:`, `shell:AppsFolder`) expect an
+/// apartment-threaded caller, and the UI thread is MTA for GSMTC.
+pub fn shell_open(target: HSTRING) {
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r = ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL);
+        if r.0 as isize <= 32 {
+            log(&format!("couldn't open {}", target.to_string_lossy()));
+        }
+    });
+}
+
+/// Disk size in px, shrunk so the window (disk plus title pill, see `overlay::height`) fits a `w`×`h` monitor.
+fn fit_size(size: u32, w: i32, h: i32) -> i32 {
+    (size as i32).min(w).min(h * 100 / 114)
 }
 
 fn trim_memory() {
@@ -259,8 +289,9 @@ fn show() {
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(mon, &mut mi);
 
-            let size = (a.cfg.borrow().size * dx / 96) as i32;
             let r = mi.rcMonitor;
+            // Capped to the monitor, or the clamps below would panic (min > max).
+            let size = fit_size(a.cfg.borrow().size * dx / 96, r.right - r.left, r.bottom - r.top);
             let x = (pt.x - size / 2).clamp(r.left, r.right - size);
             // The window runs past the disk's square at the bottom, for the title pill.
             let height = overlay::height(size);
@@ -284,12 +315,17 @@ fn show() {
             let _ = renderer.animate(true);
             *a.renderer.borrow_mut() = Some(renderer);
             *a.volume.borrow_mut() = Some(volume::Volume::open(hwnd));
+            a.shown_at.set(pt);
+            if a.media.borrow().is_none() {
+                // Startup can race the shell (autostart): try again rather than stay without media for good.
+                let m = media::Media::new(hwnd);
+                *a.media.borrow_mut() = m.ok();
+            }
             media::LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
             // Position events were ignored while hidden, so read them now.
-            with_media(|m| m.on_event(media::TICK));
+            with_media(|m| m.on_event(media::TICK, LPARAM(0)));
             a.visible.set(true);
             redraw();
-            SetTimer(Some(hwnd), TICK_TIMER, 1000, None);
             // After the snapshot, so the glass isn't darkened twice; placed right behind the disk.
             let (dim, m) = (a.dim.get(), mi.rcMonitor);
             let _ = SetLayeredWindowAttributes(dim, COLORREF(0), 0, LWA_ALPHA);
@@ -348,6 +384,7 @@ fn hide() {
         a.hover.set(Hit::None);
         a.pressed.set(Hit::None);
         a.drag.set(None);
+        a.wheel.set(0);
         let hwnd = a.hwnd.get();
         unsafe {
             let _ = KillTimer(Some(hwnd), TICK_TIMER);
@@ -382,7 +419,12 @@ fn finish_hide() {
             let _ = ShowWindow(a.dim.get(), SW_HIDE);
         }
         a.volume.borrow_mut().take();
-        a.system.borrow_mut().take();
+        if let Some(mut s) = a.system.borrow_mut().take() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), BRIGHT_TIMER);
+            }
+            s.flush(); // a brightness step still waiting for its timer
+        }
         trim_memory();
     });
 }
@@ -391,17 +433,16 @@ fn on_hotkey_down() {
     APP.with(|a| {
         let mode = a.cfg.borrow().mode;
         if a.visible.get() {
-            if mode != Mode::Hold {
-                hide();
-            }
+            // In hold mode too: if the release was missed (hook dropped, elevated window), a press still closes it.
+            hide();
             return;
         }
         a.pressed_at.set(unsafe { GetTickCount64() });
         show();
-        if mode != Mode::Toggle {
-            if let Some(hk) = a.hotkey.get() {
-                hotkey::watch_release(a.hwnd.get(), hk);
-            }
+        if mode != Mode::Toggle
+            && let Some(hk) = a.hotkey.get()
+        {
+            hotkey::watch_release(a.hwnd.get(), hk);
         }
     });
 }
@@ -414,16 +455,23 @@ fn on_hotkey_up() {
         if mode == Mode::Hold || (mode == Mode::Both && held >= TAP_MS) {
             // Pie menu: letting go over a button presses it. The art is the dead zone the
             // pointer starts in, so a plain hold-and-release doesn't cycle players.
+            // Near a screen edge the disk is pushed off-center, so the start point may already be over a
+            // button: only a pointer that moved past the art's radius presses anything.
             let hwnd = a.hwnd.get();
             let mut pt = POINT::default();
             let mut rc = RECT::default();
             unsafe {
                 let _ = GetCursorPos(&mut pt);
+            }
+            let start = a.shown_at.get();
+            let moved = ((pt.x - start.x) as f32).hypot((pt.y - start.y) as f32);
+            unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let _ = GetClientRect(hwnd, &mut rc);
             }
-            let h = overlay::hit(pt.x as f32, pt.y as f32, rc.right as f32);
-            if a.visible.get() && h != Hit::Art {
+            let size = rc.right as f32;
+            let h = overlay::hit(pt.x as f32, pt.y as f32, size);
+            if a.visible.get() && h != Hit::Art && moved >= size * 0.18 {
                 activate(hwnd, h);
             }
             hide();
@@ -438,9 +486,8 @@ fn on_tray_menu() {
             tray::ID_SETTINGS => {
                 // A separate process, so its memory is gone once it closes. Without it, open the file.
                 let exe = std::env::current_exe().unwrap_or_default().with_file_name("bemo-settings.exe");
-                let target = HSTRING::from(if exe.exists() { exe } else { config::path() }.as_os_str());
                 // ShellExecute, not std::process: that pulls ~100 KB into the exe.
-                unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
+                shell_open(HSTRING::from(if exe.exists() { exe } else { config::path() }.as_os_str()));
             }
             tray::ID_RELOAD => reload(),
             tray::ID_PAUSE => {
@@ -503,10 +550,17 @@ fn redraw() {
             let _ = r.draw(a.hover.get(), a.pressed.get(), &view);
             // shortcut: ~30 fps redraws while loading, a DirectComposition rotation would be free; revisit with M6's animations.
             unsafe {
+                let hwnd = Some(a.hwnd.get());
                 if view.loading {
-                    SetTimer(Some(a.hwnd.get()), SPIN_TIMER, 33, None);
+                    SetTimer(hwnd, SPIN_TIMER, 33, None);
                 } else {
-                    let _ = KillTimer(Some(a.hwnd.get()), SPIN_TIMER);
+                    let _ = KillTimer(hwnd, SPIN_TIMER);
+                }
+                // The once-a-second repaint only matters while the progress ring moves.
+                if view.playing && view.progress.is_some() {
+                    SetTimer(hwnd, TICK_TIMER, 1000, None);
+                } else {
+                    let _ = KillTimer(hwnd, TICK_TIMER);
                 }
             }
         }
@@ -595,20 +649,34 @@ fn on_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         let _ = ScreenToClient(hwnd, &mut pt);
     }
     let lp = LPARAM(((pt.y as u16 as isize) << 16) | pt.x as u16 as isize);
-    let notches = ((wparam.0 >> 16) & 0xFFFF) as i16 as i64 / WHEEL_DELTA as i64;
+    // Touchpads and smooth wheels send fractions of a notch; they count once they add up to one.
+    let delta = WHEEL_DELTA as i32;
+    let acc = APP.with(|a| a.wheel.get()) + ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    APP.with(|a| a.wheel.set(acc % delta));
+    let notches = (acc / delta) as i64;
+    if notches == 0 {
+        return;
+    }
     let shift = wparam.0 & MK_SHIFT != 0;
     let h = hit_at(hwnd, lp);
-    let cfg = APP.with(|a| a.cfg.borrow().clone());
+    let (volume_step, seek_step, brightness_step) = APP.with(|a| {
+        let c = a.cfg.borrow();
+        (c.volume_step, c.seek_step, c.brightness_step)
+    });
     if h == Hit::Toggle(4) {
+        let mut arm = false;
+        with_system(|s| arm = s.step_brightness(notches, brightness_step as f32 / 100.0));
+        if arm {
+            unsafe { SetTimer(Some(hwnd), BRIGHT_TIMER, 60, None) };
+        }
         // No change notification for brightness, so repaint from the cached level.
-        with_system(|s| s.step_brightness(notches, cfg.brightness_step as f32 / 100.0));
         redraw();
     } else if shift || h == Hit::Progress || h == Hit::Art {
-        with_media(|m| m.seek_by(notches * cfg.seek_step as i64));
+        with_media(|m| m.seek_by(notches * seek_step as i64));
         redraw();
     } else {
         // The ring repaints when Core Audio's change notification comes back.
-        with_volume(|v| v.step(notches, cfg.volume_step as f32 / 100.0));
+        with_volume(|v| v.step(notches, volume_step as f32 / 100.0));
     }
 }
 
@@ -655,6 +723,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TICK_TIMER || wparam.0 == SPIN_TIMER => redraw(),
         WM_TIMER if wparam.0 == HIDE_TIMER => finish_hide(),
         WM_TIMER if wparam.0 == DIM_TIMER => step_dim(),
+        WM_TIMER if wparam.0 == BRIGHT_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), BRIGHT_TIMER);
+            }
+            with_system(|s| s.flush());
+        }
         WM_APP_OPEN_SYSTEM => open_system(),
         volume::WM_APP_VOLUME => redraw(), // no-op while hidden
         system::WM_APP_SYSTEM => {
@@ -662,7 +736,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             redraw();
         }
         media::WM_APP_MEDIA => {
-            with_media(|m| m.on_event(wparam.0));
+            with_media(|m| m.on_event(wparam.0, lparam));
             redraw(); // no-op while hidden
         }
         WM_MOUSELEAVE => {
@@ -696,4 +770,17 @@ fn warm_up() {
         // Loads the audio DLLs once; the endpoints are released right away.
         drop(volume::Volume::open(a.hwnd.get()));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_size;
+
+    #[test]
+    fn disk_fits_small_high_dpi_monitors() {
+        // 600 px at 125% on a 1366x768 laptop: the window must fit, or `show`'s clamps panic.
+        let s = fit_size(600 * 120 / 96, 1366, 768);
+        assert!(s <= 1366 && crate::overlay::height(s) <= 768, "{s}");
+        assert_eq!(fit_size(280, 1920, 1080), 280);
+    }
 }

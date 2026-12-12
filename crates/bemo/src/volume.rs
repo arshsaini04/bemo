@@ -63,7 +63,7 @@ impl Drop for Endpoint {
 }
 
 /// Moves `notches` steps of `step` along the step grid, so 37% + one 2% notch reads 38%, not 39%.
-fn stepped(level: f32, notches: i64, step: f32) -> f32 {
+pub(crate) fn stepped(level: f32, notches: i64, step: f32) -> f32 {
     let (n, k) = (level / step, notches as f32);
     // Snap toward the direction of travel first; the epsilon absorbs float noise at grid points.
     let base = if k > 0.0 { (n + 1e-3).floor() } else { (n - 1e-3).ceil() };

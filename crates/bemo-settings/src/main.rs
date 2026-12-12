@@ -46,15 +46,22 @@ const TOGGLES: [(&str, Icon); 5] = [
 ];
 
 fn main() -> eframe::Result {
-    // One window at a time: a second launch brings the open one forward.
-    unsafe {
+    // One window at a time: a second launch brings the open one forward. A named mutex, not the
+    // window title, decides, so an unrelated window titled "Bemo Settings" can't stop it opening.
+    let _mutex = unsafe {
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows::Win32::System::Threading::CreateMutexW;
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
-        if let Ok(h) = FindWindowW(None, &windows::core::HSTRING::from(TITLE)) {
-            let _ = ShowWindow(h, SW_RESTORE);
-            let _ = SetForegroundWindow(h);
+        let m = CreateMutexW(None, true, windows::core::w!("Local\\Bemo.Settings"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(None, &windows::core::HSTRING::from(TITLE)) {
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+            }
             return Ok(());
         }
-    }
+        m
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
@@ -94,6 +101,10 @@ impl App {
     }
 
     fn save(&mut self) -> Result<(), String> {
+        if let Some(w) = self.warning() {
+            // Bemo couldn't register it, or it would block typing: fix the shortcut first.
+            return Err(w.into());
+        }
         config::save(&self.cfg).map_err(|e| format!("Couldn't save the config: {e}"))?;
         if self.autostart != autostart::is_enabled() {
             autostart::set(self.autostart);
@@ -133,8 +144,8 @@ impl App {
 fn check(hotkey: &str, bemos: &str) -> Option<&'static str> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
     let Some(hk) = keys::parse(hotkey) else { return Some("Not a valid shortcut. Record a new one.") };
-    if hk.mods.0 == 0 {
-        return Some("Add at least one of Ctrl, Alt, Shift or Win.");
+    if !keys::typing_safe(&hk) {
+        return Some("Add Ctrl, Alt or Win: without one, this shortcut would block typing in every app.");
     }
     if keys::parse(bemos).is_some_and(|b| (b.mods, b.vk) == (hk.mods, hk.vk)) {
         return None;
@@ -580,7 +591,12 @@ fn style(ctx: &egui::Context) {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let mut add = |name: &str, files: &[&str], family: FontFamily| {
         if let Some(bytes) = files.iter().find_map(|f| std::fs::read(format!(r"{windir}\Fonts\{f}")).ok()) {
-            fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            let mut data = egui::FontData::from_owned(bytes);
+            if family != FontFamily::Monospace {
+                // Segoe UI's tall ascent sits its letters low in egui's line box; lift them to the optical center.
+                data = data.tweak(egui::FontTweak { y_offset_factor: -0.1, ..Default::default() });
+            }
+            fonts.font_data.insert(name.into(), Arc::new(data));
             fonts.families.entry(family).or_default().insert(0, name.into());
         }
     };
@@ -618,6 +634,9 @@ fn style(ctx: &egui::Context) {
             state.fg_stroke.color = TEXT;
             state.expansion = 0.0;
         }
+        // egui insets a button's content by its state's stroke width, so every state keeps 1 px or buttons shift on hover.
+        w.inactive.bg_stroke = Stroke::new(1.0, STROKE);
+        w.open.bg_stroke = Stroke::new(1.0, STROKE);
         w.hovered.bg_stroke = Stroke::new(1.0, STROKE_STRONG);
         w.active.bg_stroke = Stroke::new(1.0, ACCENT);
         w.noninteractive.fg_stroke.color = TEXT;
@@ -645,6 +664,7 @@ mod tests {
         assert!(check(combo, "Alt+Shift+Space").is_some_and(|w| w.starts_with("Already used")));
         assert_eq!(check(combo, combo), None, "Bemo's own shortcut is never flagged");
         assert!(check("Alt+Nope", "Alt+Shift+Space").is_some());
+        assert!(check("Shift+A", "Alt+Shift+Space").is_some_and(|w| w.starts_with("Add Ctrl")));
         done_tx.send(()).unwrap();
         owner.join().unwrap();
     }
