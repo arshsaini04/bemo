@@ -182,6 +182,7 @@ pub struct Gpu {
     device: ID2D1Device,
     dcomp: IDCompositionDevice,
     dwrite: IDWriteFactory,
+    wic: IWICImagingFactory,
 }
 
 impl Gpu {
@@ -205,7 +206,8 @@ impl Gpu {
             let device = d2d.CreateDevice(&dxgi_dev)?;
             let dcomp = DCompositionCreateDevice(&dxgi_dev)?;
             let dwrite = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Self { d3d, dxgi: CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?, d2d, device, dcomp, dwrite })
+            let wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            Ok(Self { d3d, dxgi: CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?, d2d, device, dcomp, dwrite, wic })
         }
     }
 }
@@ -225,6 +227,15 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     /// One line of Segoe UI, cut with "…" when too long.
     caption: IDWriteTextFormat,
+    /// The title pill's text, laid out once per title rather than once per frame.
+    title: RefCell<Option<(String, IDWriteTextLayout, DWRITE_TEXT_METRICS)>>,
+    wic: IWICImagingFactory,
+    /// Brushes that never change, made once per show instead of once per frame.
+    shadow: ID2D1RadialGradientBrush,
+    rim: ID2D1LinearGradientBrush,
+    tint: ID2D1SolidColorBrush,
+    /// The one brush for every flat color: `draw` recolors it before each use.
+    solid: ID2D1SolidColorBrush,
     size: u32,
     /// Decoded album art, tagged with the `art_gen` it came from.
     art: RefCell<(u32, Option<ID2D1Bitmap1>)>,
@@ -346,7 +357,48 @@ impl Renderer {
             visual.SetEffect(&fade)?;
             target.SetRoot(&visual)?;
 
+            // Soft shadow, a little below the disk, fading out at the window edge.
+            let (c, r) = (s / 2.0, radius(s));
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0.0, 0.0, 0.0, 0.40) },
+                D2D1_GRADIENT_STOP { position: r / c * 0.96, color: rgba(0.0, 0.0, 0.0, 0.40) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0.0, 0.0, 0.0, 0.0) },
+            ];
+            let stops = dc.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)?;
+            let shadow = dc.CreateRadialGradientBrush(
+                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: Vector2 { x: c, y: c + r * 0.03 },
+                    gradientOriginOffset: Vector2 { x: 0.0, y: 0.0 },
+                    radiusX: c,
+                    radiusY: c,
+                },
+                None,
+                &stops,
+            )?;
+            // Highlight rim: bright at the top, fading toward the bottom.
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(1.0, 1.0, 1.0, 0.40) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(1.0, 1.0, 1.0, 0.04) },
+            ];
+            let stops = dc.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)?;
+            let rim = dc.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { x: c, y: c - r },
+                    endPoint: Vector2 { x: c, y: c + r },
+                },
+                None,
+                &stops,
+            )?;
+            let tint = dc.CreateSolidColorBrush(&rgba(0.055, 0.063, 0.075, 0.70), None)?;
+            let solid = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
+
             Ok(Self {
+                title: RefCell::new(None),
+                wic: gpu.wic.clone(),
+                shadow,
+                rim,
+                tint,
+                solid,
                 swap,
                 factory: d2d,
                 dc,
@@ -401,7 +453,7 @@ impl Renderer {
 
     fn decode(&self, bytes: &[u8]) -> Result<ID2D1Bitmap1> {
         unsafe {
-            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let wic = &self.wic;
             // The stream borrows `bytes`; it's done with them before this returns.
             let stream = wic.CreateStream()?;
             stream.InitializeFromMemory(bytes)?;
@@ -433,66 +485,37 @@ impl Renderer {
         };
         unsafe {
             let dc = &self.dc;
-            let white = |a: f32| dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, a), None);
+            // Every flat color goes through `self.solid`; D2D captures a brush's color at each draw call.
+            let solid = |c: D2D1_COLOR_F| {
+                self.solid.SetColor(&c);
+                &self.solid
+            };
+            let white = |a: f32| solid(rgba(1.0, 1.0, 1.0, a));
             dc.BeginDraw();
             dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-            // Soft shadow, a little below the disk, fading out at the window edge.
-            let shadow = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(0.0, 0.0, 0.0, 0.40) },
-                D2D1_GRADIENT_STOP { position: r / c * 0.96, color: rgba(0.0, 0.0, 0.0, 0.40) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(0.0, 0.0, 0.0, 0.0) },
-            ];
-            let stops = dc.CreateGradientStopCollection(&shadow, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)?;
-            let shadow = dc.CreateRadialGradientBrush(
-                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: Vector2 { x: c, y: c + r * 0.03 },
-                    gradientOriginOffset: Vector2 { x: 0.0, y: 0.0 },
-                    radiusX: c,
-                    radiusY: c,
-                },
-                None,
-                &stops,
-            )?;
-            dc.FillEllipse(&circle(center, c), &shadow);
-
-            // Frosted glass with a dark tint.
+            dc.FillEllipse(&circle(center, c), &self.shadow);
+            // Frosted glass with a dark tint, and the highlight rim.
             dc.FillEllipse(&circle(center, r), &self.glass);
-            let tint = dc.CreateSolidColorBrush(&rgba(0.055, 0.063, 0.075, 0.70), None)?;
-            dc.FillEllipse(&circle(center, r), &tint);
-
-            // Highlight rim: bright at the top, fading toward the bottom.
-            let rim = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(1.0, 1.0, 1.0, 0.40) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(1.0, 1.0, 1.0, 0.04) },
-            ];
-            let stops = dc.CreateGradientStopCollection(&rim, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)?;
-            let rim = dc.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 { x: c, y: c - r },
-                    endPoint: Vector2 { x: c, y: c + r },
-                },
-                None,
-                &stops,
-            )?;
-            dc.DrawEllipse(&circle(center, r - r * 0.005), &rim, r * 0.01, None);
+            dc.FillEllipse(&circle(center, r), &self.tint);
+            dc.DrawEllipse(&circle(center, r - r * 0.005), &self.rim, r * 0.01, None);
 
             // Volume ring, progress ring and the art well.
-            dc.DrawEllipse(&circle(center, VOLUME * r), &white(0.10 + glow(Hit::Volume))?, r * 0.025, None);
+            dc.DrawEllipse(&circle(center, VOLUME * r), white(0.10 + glow(Hit::Volume)), r * 0.025, None);
             if let Some(v) = view.volume.filter(|v| *v > 0.002) {
                 let level = self.arc(center, VOLUME * r, 270.0, 270.0 + v.min(1.0) * 359.9)?;
                 let a = if view.muted == Some(true) { 0.25 } else { 0.88 };
-                dc.DrawGeometry(&level, &white(a)?, r * 0.025, &self.round);
+                dc.DrawGeometry(&level, white(a), r * 0.025, &self.round);
             }
-            dc.DrawEllipse(&circle(center, PROGRESS * r), &white(0.13 + glow(Hit::Progress))?, r * 0.016, None);
+            dc.DrawEllipse(&circle(center, PROGRESS * r), white(0.13 + glow(Hit::Progress)), r * 0.016, None);
             if let Some(p) = view.progress.filter(|p| *p > 0.002) {
                 let done = self.arc(center, PROGRESS * r, 270.0, 270.0 + p.min(1.0) * 359.9)?;
-                dc.DrawGeometry(&done, &white(0.90)?, r * 0.016, &self.round);
+                dc.DrawGeometry(&done, white(0.90), r * 0.016, &self.round);
             }
 
             // Album art, cropped to fill the well.
             let well = circle(center, ART * r);
-            dc.FillEllipse(&well, &white(0.06)?);
+            dc.FillEllipse(&well, white(0.06));
             if let (true, Some(bmp)) = (view.art, &self.art.borrow().1) {
                 let sz = bmp.GetSize();
                 let k = 2.0 * ART * r / sz.width.min(sz.height);
@@ -512,38 +535,37 @@ impl Renderer {
                 });
                 dc.FillEllipse(&well, &brush);
                 if view.dim {
-                    dc.FillEllipse(&well, &dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.55), None)?);
+                    dc.FillEllipse(&well, solid(rgba(0.0, 0.0, 0.0, 0.55)));
                 }
             } else {
                 // No art yet: a faint music note in the empty well.
                 let u = ART * r * 0.32;
-                let faint = white(0.35)?;
+                let faint = white(0.35);
                 let head = D2D1_ELLIPSE { point: Vector2 { x: c - 0.35 * u, y: c + 0.55 * u }, radiusX: 0.38 * u, radiusY: 0.3 * u };
-                dc.FillEllipse(&head, &faint);
+                dc.FillEllipse(&head, faint);
                 let (foot, top) = (Vector2 { x: c + 0.02 * u, y: c + 0.55 * u }, Vector2 { x: c + 0.02 * u, y: c - 0.8 * u });
-                dc.DrawLine(foot, top, &faint, r * 0.016, &self.round);
-                dc.DrawLine(top, Vector2 { x: c + 0.55 * u, y: c - 0.45 * u }, &faint, r * 0.016, &self.round);
+                dc.DrawLine(foot, top, faint, r * 0.016, &self.round);
+                dc.DrawLine(top, Vector2 { x: c + 0.55 * u, y: c - 0.45 * u }, faint, r * 0.016, &self.round);
             }
             if glow(Hit::Art) > 0.0 {
-                dc.FillEllipse(&well, &white(glow(Hit::Art))?);
+                dc.FillEllipse(&well, white(glow(Hit::Art)));
             }
             if view.loading {
                 // A 270° arc that turns once a second; the angle comes from the clock, so frame timing doesn't matter.
-                dc.FillEllipse(&well, &dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.45), None)?);
+                dc.FillEllipse(&well, solid(rgba(0.0, 0.0, 0.0, 0.45)));
                 let a = (GetTickCount64() % 1000) as f32 * 0.36;
                 let spin = self.arc(center, ART * r * 0.35, a, a + 270.0)?;
-                dc.DrawGeometry(&spin, &white(0.9)?, r * 0.03, &self.round);
+                dc.DrawGeometry(&spin, white(0.9), r * 0.03, &self.round);
             }
 
             // One dot per media session; the shown one is bright.
             if view.sessions > 1 {
                 let gap = r * 0.065;
                 let x0 = c - gap * (view.sessions - 1) as f32 / 2.0;
-                let halo = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.45), None)?;
                 for i in 0..view.sessions {
                     let p = Vector2 { x: x0 + gap * i as f32, y: c + ART * r * 0.78 };
-                    dc.FillEllipse(&circle(p, r * 0.03), &halo);
-                    dc.FillEllipse(&circle(p, r * 0.018), &white(if i == view.index { 0.95 } else { 0.4 })?);
+                    dc.FillEllipse(&circle(p, r * 0.03), solid(rgba(0.0, 0.0, 0.0, 0.45)));
+                    dc.FillEllipse(&circle(p, r * 0.018), white(if i == view.index { 0.95 } else { 0.4 }));
                 }
             }
 
@@ -551,12 +573,12 @@ impl Renderer {
             if shown_count() > 0 {
                 let spread = (shown_count() as f32 - 1.0) / 2.0 * TOGGLE_STEP + 13.0;
                 let band = self.arc(center, ORBIT * r, 90.0 - spread, 90.0 + spread)?;
-                dc.DrawGeometry(&band, &white(0.06)?, BUTTON * r * 1.8, &self.round);
+                dc.DrawGeometry(&band, white(0.06), BUTTON * r * 1.8, &self.round);
             }
 
-            let (ink, grey) = (white(0.9)?, white(0.3)?);
-            let accent = |a: f32| dc.CreateSolidColorBrush(&rgba(0.424, 0.706, 1.0, a), None); // #6CB4FF
-            let blue = accent(1.0)?;
+            let (ink, grey, blue) = (rgba(1.0, 1.0, 1.0, 0.9), rgba(1.0, 1.0, 1.0, 0.3), rgba(0.424, 0.706, 1.0, 1.0));
+            let accent = |a: f32| solid(rgba(0.424, 0.706, 1.0, a)); // #6CB4FF
+            // shortcut: icon and arc geometries are still rebuilt per frame; cache them per layout if the spinner's cost shows up.
             for (h, a) in buttons() {
                 // Toggles: `Some(None)` = unavailable (grey), `Some(Some(true))` = off (slashed).
                 let slash = match h {
@@ -578,44 +600,49 @@ impl Renderer {
                 let lit = matches!(h, Hit::Toggle(0..=3)) && slash == Some(Some(false));
                 let g = glow(h);
                 if g > 0.0 {
-                    dc.FillEllipse(&circle(p, BUTTON * r), &white(g)?);
+                    dc.FillEllipse(&circle(p, BUTTON * r), white(g));
                 }
                 if lit {
-                    dc.FillEllipse(&circle(p, BUTTON * r), &accent(0.20)?);
-                    dc.DrawEllipse(&circle(p, BUTTON * r - r * 0.004), &accent(0.45)?, r * 0.008, None);
+                    dc.FillEllipse(&circle(p, BUTTON * r), accent(0.20));
+                    dc.DrawEllipse(&circle(p, BUTTON * r - r * 0.004), accent(0.45), r * 0.008, None);
                 }
                 let u = if h == Hit::Play { r * 0.085 } else { r * 0.065 };
                 let h = if h == Hit::Play && view.playing { Hit::Body } else { h };
-                self.icon(h, p, u, if lit { &blue } else if on { &ink } else { &grey }, r * 0.016)?;
+                self.icon(h, p, u, solid(if lit { blue } else if on { ink } else { grey }), r * 0.016)?;
                 if let (Hit::Toggle(4), Some(b)) = (h, view.brightness.filter(|b| *b > 0.002)) {
                     // Brightness level: an arc around the sun, from 12 o'clock.
                     let level = self.arc(p, BUTTON * r * 0.92, 270.0, 270.0 + b.min(1.0) * 359.9)?;
-                    dc.DrawGeometry(&level, &white(0.7)?, r * 0.012, &self.round);
+                    dc.DrawGeometry(&level, white(0.7), r * 0.012, &self.round);
                 }
                 if slash == Some(Some(true)) {
                     // Muted or off: a slash across the icon.
                     let (a, b) = (Vector2 { x: p.x - 0.8 * u, y: p.y - 0.8 * u }, Vector2 { x: p.x + 0.8 * u, y: p.y + 0.8 * u });
-                    dc.DrawLine(a, b, &ink, r * 0.016, &self.round);
+                    dc.DrawLine(a, b, solid(ink), r * 0.016, &self.round);
                 }
             }
 
             // Title pill under the disk; a dimmer placeholder when no track has been seen.
             {
                 let (title, alpha) = if view.title.is_empty() { ("Nothing playing", 0.55) } else { (view.title.as_str(), 0.95) };
-                let text: Vec<u16> = title.encode_utf16().collect();
                 let (px, py) = (s * 0.04, s * 0.018);
                 let max = s * 0.94 - 2.0 * px;
-                let layout = self.dwrite.CreateTextLayout(&text, &self.caption, max, s)?;
-                let mut m = DWRITE_TEXT_METRICS::default();
-                layout.GetMetrics(&mut m)?;
+                let mut cache = self.title.borrow_mut();
+                if cache.as_ref().is_none_or(|(t, ..)| t != title) {
+                    let text: Vec<u16> = title.encode_utf16().collect();
+                    let layout = self.dwrite.CreateTextLayout(&text, &self.caption, max, s)?;
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    layout.GetMetrics(&mut m)?;
+                    *cache = Some((title.to_string(), layout, m));
+                }
+                let Some((_, layout, m)) = cache.as_ref() else { unreachable!() };
                 let (w, h) = (m.width.min(max) + 2.0 * px, m.height + 2.0 * py);
                 let top = s + (height(self.size as i32) as f32 - s) * 0.45 - h / 2.0;
                 let rect = D2D_RECT_F { left: c - w / 2.0, top, right: c + w / 2.0, bottom: top + h };
                 let pill = D2D1_ROUNDED_RECT { rect, radiusX: h / 2.0, radiusY: h / 2.0 };
-                dc.FillRoundedRectangle(&pill, &dc.CreateSolidColorBrush(&rgba(0.07, 0.078, 0.086, 0.78), None)?);
-                dc.DrawRoundedRectangle(&pill, &white(0.10)?, 1.0, None);
-                let ink = dc.CreateSolidColorBrush(&rgba(0.886, 0.886, 0.898, alpha), None)?; // #E2E2E5
-                dc.DrawTextLayout(Vector2 { x: rect.left + px, y: top + py }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                dc.FillRoundedRectangle(&pill, solid(rgba(0.07, 0.078, 0.086, 0.78)));
+                dc.DrawRoundedRectangle(&pill, white(0.10), 1.0, None);
+                let ink = solid(rgba(0.886, 0.886, 0.898, alpha)); // #E2E2E5
+                dc.DrawTextLayout(Vector2 { x: rect.left + px, y: top + py }, layout, ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
 
             dc.EndDraw(None, None)?;

@@ -11,8 +11,7 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Variant::*;
 use windows::Win32::System::Wmi::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{BSTR, Error, PCWSTR, Result, w};
 
 use crate::overlay::View;
@@ -24,7 +23,12 @@ pub struct System {
     wifi: Option<Radio>,
     bt: Option<Radio>,
     bright: Option<Brightness>,
+    /// Brightness the wheel asked for, not yet written; `flush` writes it (see main's `BRIGHT_TIMER`).
+    pending: Option<f32>,
 }
+
+/// `RequestAccessAsync` blocks for a round trip; once per process is enough.
+static ACCESS: std::sync::Once = std::sync::Once::new();
 
 impl System {
     pub fn open(mon: HMONITOR) -> Self {
@@ -34,7 +38,7 @@ impl System {
         if let Err(e) = &bright {
             crate::log(&format!("brightness unavailable: {e:?}"));
         }
-        Self { wifi: find(RadioKind::WiFi), bt: find(RadioKind::Bluetooth), bright: bright.ok() }
+        Self { wifi: find(RadioKind::WiFi), bt: find(RadioKind::Bluetooth), bright: bright.ok(), pending: None }
     }
 
     /// Flips Wi-Fi (`bt == false`) or Bluetooth. A missing radio is greyed out and ignores clicks.
@@ -42,11 +46,13 @@ impl System {
         let Some(r) = (if bt { &self.bt } else { &self.wifi }) else { return };
         let to = if r.State() == Ok(RadioState::On) { RadioState::Off } else { RadioState::On };
         // Docs require this before SetStateAsync; without it, switching on can be refused.
-        if let Ok(a) = Radio::RequestAccessAsync().and_then(|op| op.join()) {
-            if a != RadioAccessStatus::Allowed {
+        ACCESS.call_once(|| {
+            if let Ok(a) = Radio::RequestAccessAsync().and_then(|op| op.join())
+                && a != RadioAccessStatus::Allowed
+            {
                 crate::log(&format!("radio access: {a:?}"));
             }
-        }
+        });
         let hwnd = hwnd.0 as isize;
         let started = r.SetStateAsync(to).and_then(|op| {
             op.when(move |s| unsafe {
@@ -62,13 +68,22 @@ impl System {
         }
     }
 
-    /// `notches` steps of `step` (0..1), landing on that step's grid.
-    pub fn step_brightness(&mut self, notches: i64, step: f32) {
-        if let Some(b) = &mut self.bright {
-            let to = ((b.level() / step).round() + notches as f32) * step;
-            if let Err(e) = b.set(to.clamp(0.0, 1.0)) {
-                crate::log(&format!("set brightness failed: {e:?}"));
-            }
+    /// `notches` steps of `step` (0..1), landing on that step's grid. Only records the target: returns
+    /// true when it is the first one since the last `flush`, so the caller arms the write timer.
+    pub fn step_brightness(&mut self, notches: i64, step: f32) -> bool {
+        let Some(b) = &self.bright else { return false };
+        let first = self.pending.is_none();
+        let from = self.pending.unwrap_or_else(|| b.level());
+        self.pending = Some(crate::volume::stepped(from, notches, step));
+        first
+    }
+
+    /// Writes the pending brightness: one slow DDC/WMI call for a whole burst of wheel notches.
+    pub fn flush(&mut self) {
+        if let (Some(b), Some(to)) = (&self.bright, self.pending.take())
+            && let Err(e) = b.set(to)
+        {
+            crate::log(&format!("set brightness failed: {e:?}"));
         }
     }
 
@@ -76,7 +91,7 @@ impl System {
         let on = |r: &Option<Radio>| r.as_ref().and_then(|r| r.State().ok()).map(|s| s == RadioState::On);
         view.wifi = on(&self.wifi);
         view.bluetooth = on(&self.bt);
-        view.brightness = self.bright.as_ref().map(Brightness::level);
+        view.brightness = self.bright.as_ref().map(|b| self.pending.unwrap_or_else(|| b.level()));
     }
 }
 
@@ -88,10 +103,7 @@ pub fn on_done(wparam: WPARAM, lparam: LPARAM) {
 }
 
 fn settings(bt: bool) {
-    let page = if bt { w!("ms-settings:bluetooth") } else { w!("ms-settings:network-wifi") };
-    unsafe {
-        ShellExecuteW(None, w!("open"), page, None, None, SW_SHOWNORMAL);
-    }
+    crate::shell_open(if bt { "ms-settings:bluetooth" } else { "ms-settings:network-wifi" }.into());
 }
 
 /// The level is cached: DDC reads take tens of ms and WMI reads are a query.
@@ -149,7 +161,8 @@ impl Brightness {
 
     fn level(&self) -> f32 {
         match self {
-            Self::Ddc { min, max, cur, .. } => (cur.get() - min) as f32 / (max - min) as f32,
+            // Some monitors report `cur` below `min`; a plain subtraction would underflow.
+            Self::Ddc { min, max, cur, .. } => (cur.get().saturating_sub(*min) as f32 / (max - min) as f32).min(1.0),
             Self::Wmi { cur, .. } => cur.get() as f32 / 100.0,
         }
     }
@@ -227,6 +240,7 @@ mod tests {
         let b = v.brightness.expect("no brightness control");
         let t = std::time::Instant::now();
         s.step_brightness(1, 0.05);
+        s.flush();
         println!("step {:?}", t.elapsed());
         s.fill(&mut v);
         assert!(v.brightness.unwrap() > b);

@@ -1,6 +1,6 @@
 //! System tray icon and its context menu.
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -69,6 +69,8 @@ pub fn show_menu(hwnd: HWND, paused: bool, autostart: bool) -> usize {
             hwnd,
             None,
         );
+        // Documented workaround (KB135788): without it the menu sometimes won't dismiss the next time.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         cmd.0 as usize
     }
