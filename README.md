@@ -21,7 +21,9 @@ Not supported: macOS, Linux, 32-bit Windows, and Windows on ARM, which hasn't be
 
 ## Install
 
-Download `BemoSetup-x.y.z.exe` from the [latest release](https://github.com/arshsaini04/bemo/releases/latest) and run it. It installs Bemo for your user only, so it doesn't need admin rights. It adds Bemo and Bemo Settings to the Start menu, and you can uninstall it from Settings → Apps.
+Download `BemoSetup-x.y.z.exe` from the [latest release](https://github.com/arshsaini04/bemo/releases/latest) and run it. It installs Bemo for your user only, so it doesn't need admin rights. It adds Bemo to the Start menu, and you can uninstall it from Settings → Apps.
+
+Bemo runs in the system tray. To open its settings, open Bemo from the Start menu again while it's running, or use **Settings** in the tray menu.
 
 Windows may show a SmartScreen warning because the installer isn't code-signed yet. Click **More info** → **Run anyway**.
 

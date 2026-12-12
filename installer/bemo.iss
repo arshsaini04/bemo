@@ -36,8 +36,12 @@ Source: "..\target\release\bemo.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\bemo-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+; One entry: opening Bemo while it's running shows Settings (main.rs).
 Name: "{userprograms}\Bemo"; Filename: "{app}\bemo.exe"
-Name: "{userprograms}\Bemo Settings"; Filename: "{app}\bemo-settings.exe"
+
+[InstallDelete]
+; Separate Settings shortcut from 0.1.0
+Type: files; Name: "{userprograms}\Bemo Settings.lnk"
 
 [Registry]
 ; Same key, name and quoted value the app's own "Start with Windows" toggle writes (autostart.rs),

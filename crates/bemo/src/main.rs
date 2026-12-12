@@ -121,10 +121,13 @@ fn main() {
         let msg_reload = RegisterWindowMessageW(w!("Bemo.Reload"));
 
         // Single instance: if Bemo is already running, ask it to reload its config and exit.
+        // Opened again by the user (Start menu), it also shows Settings; bemo-settings passes
+        // --reload after saving so it doesn't reopen itself.
         let _mutex = CreateMutexW(None, true, w!("Local\\Bemo.Singleton"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            let open_settings = !std::env::args().any(|a| a == "--reload");
             if let Ok(h) = FindWindowW(CLASS, None) {
-                let _ = PostMessageW(Some(h), msg_reload, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(h), msg_reload, WPARAM(open_settings as usize), LPARAM(0));
             }
             return;
         }
@@ -479,16 +482,18 @@ fn on_hotkey_up() {
     });
 }
 
+/// Settings is a separate process, so its memory is gone once it closes. Without it, open the file.
+fn open_settings() {
+    let exe = std::env::current_exe().unwrap_or_default().with_file_name("bemo-settings.exe");
+    // ShellExecute, not std::process: that pulls ~100 KB into the exe.
+    shell_open(HSTRING::from(if exe.exists() { exe } else { config::path() }.as_os_str()));
+}
+
 fn on_tray_menu() {
     APP.with(|a| {
         let hwnd = a.hwnd.get();
         match tray::show_menu(hwnd, a.paused.get(), autostart::is_enabled()) {
-            tray::ID_SETTINGS => {
-                // A separate process, so its memory is gone once it closes. Without it, open the file.
-                let exe = std::env::current_exe().unwrap_or_default().with_file_name("bemo-settings.exe");
-                // ShellExecute, not std::process: that pulls ~100 KB into the exe.
-                shell_open(HSTRING::from(if exe.exists() { exe } else { config::path() }.as_os_str()));
-            }
+            tray::ID_SETTINGS => open_settings(),
             tray::ID_RELOAD => reload(),
             tray::ID_PAUSE => {
                 a.paused.set(!a.paused.get());
@@ -745,7 +750,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_DESTROY => unsafe { PostQuitMessage(0) },
-        m if m == reload_msg && m != 0 => reload(),
+        m if m == reload_msg && m != 0 => {
+            reload();
+            if wparam.0 == 1 {
+                open_settings();
+            }
+        }
         m if m == taskbar_msg && m != 0 => tray::add(hwnd),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }

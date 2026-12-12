@@ -122,8 +122,9 @@ impl App {
             autostart::set(self.autostart);
         }
         // Bemo is single-instance: launching it again makes the running copy reload (or starts it).
+        // --reload stops the running copy from opening Settings again.
         let exe = std::env::current_exe().map(|p| p.with_file_name("bemo.exe"));
-        exe.and_then(|exe| std::process::Command::new(exe).spawn())
+        exe.and_then(|exe| std::process::Command::new(exe).arg("--reload").spawn())
             .map(drop)
             .map_err(|e| format!("Saved, but couldn't reach bemo.exe: {e}"))
     }
