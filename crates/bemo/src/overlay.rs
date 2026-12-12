@@ -72,6 +72,14 @@ const VOLUME_IN: f32 = 0.86;
 const ORBIT: f32 = 0.70;
 const BUTTON: f32 = 0.12;
 const TOGGLE_STEP: f32 = 22.0;
+/// Ring stroke widths, and the gap between band pieces and between the band and the rings (~6 px,
+/// --spacing-1-5, at the default size); CORNER is the pieces' corner radius (~8 px, --radius-element).
+const PROGRESS_W: f32 = 0.016;
+const VOLUME_W: f32 = 0.025;
+const GAP: f32 = 0.04;
+const CORNER: f32 = 0.05;
+/// Room past the outer toggles' centers to the toggle section's edges, in degrees: a button's half-width at ORBIT, plus a margin.
+const TOGGLE_PAD: f32 = 14.0;
 const TOGGLES: u8 = 5;
 /// Show and hide animation length.
 pub const ANIM_MS: u32 = 140;
@@ -87,13 +95,34 @@ fn shown_count() -> u8 {
     SHOWN.load(Ordering::Relaxed).count_ones() as u8
 }
 
-/// Every button with its angle in degrees (0 = right, 90 = down). The shown toggles stay centered at the bottom.
+/// Half the toggle section's angle, centered on 90° (straight down); 0 with no toggles shown.
+fn toggle_half() -> f32 {
+    match shown_count() {
+        0 => 0.0,
+        n => (n as f32 - 1.0) / 2.0 * TOGGLE_STEP + TOGGLE_PAD,
+    }
+}
+
+/// The media segments as (button, start°, end°), clockwise from the toggle section's left edge:
+/// the rest of the ring split in three, so Play stays at the top.
+fn media() -> [(Hit, f32, f32); 3] {
+    let start = 90.0 + toggle_half();
+    let w = (360.0 - 2.0 * toggle_half()) / 3.0;
+    [Hit::Prev, Hit::Play, Hit::Next].map(|h| {
+        let k = match h { Hit::Prev => 0.0, Hit::Play => 1.0, _ => 2.0 };
+        (h, start + k * w, start + (k + 1.0) * w)
+    })
+}
+
+/// Every button with its angle in degrees (0 = right, 90 = down). Media buttons sit mid-segment;
+/// the shown toggles stay centered at the bottom.
 fn buttons() -> impl Iterator<Item = (Hit, f32)> {
     let shown = SHOWN.load(Ordering::Relaxed);
     let mid = (shown_count() as f32 - 1.0) / 2.0;
     let toggles = (0..TOGGLES).filter(move |i| shown & 1 << i != 0).enumerate();
-    [(Hit::Play, 270.0), (Hit::Next, 0.0), (Hit::Prev, 180.0)]
+    media()
         .into_iter()
+        .map(|(h, a0, a1)| (h, (a0 + a1) / 2.0))
         .chain(toggles.map(move |(k, i)| (Hit::Toggle(i), 90.0 + (mid - k as f32) * TOGGLE_STEP)))
 }
 
@@ -130,10 +159,13 @@ pub fn hit(x: f32, y: f32, size: f32) -> Hit {
         Hit::Art
     } else if d <= PROGRESS_OUT {
         Hit::Progress
-    } else if d >= VOLUME_IN {
-        Hit::Volume
+    } else if d < VOLUME_IN {
+        // Anywhere in a media segment presses its button; the toggle section's gaps are Body.
+        // Angles from the toggle section's left edge, so the segments run 0..360 without wrapping.
+        let a = (dy.atan2(dx).to_degrees() - 90.0 - toggle_half()).rem_euclid(360.0) + 90.0 + toggle_half();
+        media().into_iter().find(|&(_, a0, a1)| (a0..a1).contains(&a)).map_or(Hit::Body, |(h, ..)| h)
     } else {
-        Hit::Body
+        Hit::Volume
     }
 }
 
@@ -243,6 +275,30 @@ pub struct Renderer {
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
+}
+
+/// `0xRRGGBB` at alpha `a`.
+fn hex(rgb: u32, a: f32) -> D2D1_COLOR_F {
+    let ch = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0;
+    rgba(ch(16), ch(8), ch(0), a)
+}
+
+// Astryx Core dark tokens, the same set the settings window uses.
+const CARD: u32 = 0x1F1F22; // --color-background-card
+const POPOVER: u32 = 0x28292C; // --color-background-popover
+const TEXT: u32 = 0xDFE2E5; // --color-text-primary
+const TEXT_SECONDARY: u32 = 0xB0B5BB; // --color-text-secondary
+const TEXT_DISABLED: u32 = 0x6F747C; // --color-text-disabled
+const ACCENT: u32 = 0x2694FE; // --color-icon-accent
+const ACCENT_MUTED: u32 = 0x0082FB; // --color-accent-muted, at 25%
+const BORDER: u32 = 0xF2F4F6; // --color-border, at 10%
+const HOVER_A: f32 = 0.08; // --color-overlay-hover, raised a step to read on glass
+const PRESSED_A: f32 = 0.16; // --color-overlay-pressed, likewise
+
+/// `rgb` with white laid over it at alpha `w`, as one opaque color.
+fn lighten(rgb: u32, w: f32) -> D2D1_COLOR_F {
+    let c = hex(rgb, 1.0);
+    rgba(c.r + (1.0 - c.r) * w, c.g + (1.0 - c.g) * w, c.b + (1.0 - c.b) * w, 1.0)
 }
 
 fn circle(point: Vector2, r: f32) -> D2D1_ELLIPSE {
@@ -377,8 +433,8 @@ impl Renderer {
             )?;
             // Highlight rim: bright at the top, fading toward the bottom.
             let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(1.0, 1.0, 1.0, 0.40) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(1.0, 1.0, 1.0, 0.04) },
+                D2D1_GRADIENT_STOP { position: 0.0, color: hex(BORDER, 0.24) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: hex(BORDER, 0.06) },
             ];
             let stops = dc.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)?;
             let rim = dc.CreateLinearGradientBrush(
@@ -389,7 +445,7 @@ impl Renderer {
                 None,
                 &stops,
             )?;
-            let tint = dc.CreateSolidColorBrush(&rgba(0.055, 0.063, 0.075, 0.70), None)?;
+            let tint = dc.CreateSolidColorBrush(&hex(CARD, 0.82), None)?;
             let solid = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
 
             Ok(Self {
@@ -476,9 +532,9 @@ impl Renderer {
         };
         let glow = |h: Hit| {
             if pressed == h {
-                0.24
+                PRESSED_A
             } else if hover == h && pressed == Hit::None {
-                0.12
+                HOVER_A
             } else {
                 0.0
             }
@@ -491,6 +547,7 @@ impl Renderer {
                 &self.solid
             };
             let white = |a: f32| solid(rgba(1.0, 1.0, 1.0, a));
+            let token = |rgb: u32, a: f32| solid(hex(rgb, a));
             dc.BeginDraw();
             dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
@@ -501,21 +558,22 @@ impl Renderer {
             dc.DrawEllipse(&circle(center, r - r * 0.005), &self.rim, r * 0.01, None);
 
             // Volume ring, progress ring and the art well.
-            dc.DrawEllipse(&circle(center, VOLUME * r), white(0.10 + glow(Hit::Volume)), r * 0.025, None);
+            // Tracks are --color-border; volume fills in primary text, progress in the accent.
+            dc.DrawEllipse(&circle(center, VOLUME * r), token(BORDER, 0.12 + glow(Hit::Volume)), r * VOLUME_W, None);
             if let Some(v) = view.volume.filter(|v| *v > 0.002) {
                 let level = self.arc(center, VOLUME * r, 270.0, 270.0 + v.min(1.0) * 359.9)?;
-                let a = if view.muted == Some(true) { 0.25 } else { 0.88 };
-                dc.DrawGeometry(&level, white(a), r * 0.025, &self.round);
+                let fill = if view.muted == Some(true) { token(TEXT_DISABLED, 1.0) } else { token(TEXT, 1.0) };
+                dc.DrawGeometry(&level, fill, r * VOLUME_W, &self.round);
             }
-            dc.DrawEllipse(&circle(center, PROGRESS * r), white(0.13 + glow(Hit::Progress)), r * 0.016, None);
+            dc.DrawEllipse(&circle(center, PROGRESS * r), token(BORDER, 0.14 + glow(Hit::Progress)), r * PROGRESS_W, None);
             if let Some(p) = view.progress.filter(|p| *p > 0.002) {
                 let done = self.arc(center, PROGRESS * r, 270.0, 270.0 + p.min(1.0) * 359.9)?;
-                dc.DrawGeometry(&done, white(0.90), r * 0.016, &self.round);
+                dc.DrawGeometry(&done, token(ACCENT, 1.0), r * PROGRESS_W, &self.round);
             }
 
             // Album art, cropped to fill the well.
             let well = circle(center, ART * r);
-            dc.FillEllipse(&well, white(0.06));
+            dc.FillEllipse(&well, token(POPOVER, 0.9));
             if let (true, Some(bmp)) = (view.art, &self.art.borrow().1) {
                 let sz = bmp.GetSize();
                 let k = 2.0 * ART * r / sz.width.min(sz.height);
@@ -540,7 +598,7 @@ impl Renderer {
             } else {
                 // No art yet: a faint music note in the empty well.
                 let u = ART * r * 0.32;
-                let faint = white(0.35);
+                let faint = token(TEXT_DISABLED, 1.0);
                 let head = D2D1_ELLIPSE { point: Vector2 { x: c - 0.35 * u, y: c + 0.55 * u }, radiusX: 0.38 * u, radiusY: 0.3 * u };
                 dc.FillEllipse(&head, faint);
                 let (foot, top) = (Vector2 { x: c + 0.02 * u, y: c + 0.55 * u }, Vector2 { x: c + 0.02 * u, y: c - 0.8 * u });
@@ -555,7 +613,7 @@ impl Renderer {
                 dc.FillEllipse(&well, solid(rgba(0.0, 0.0, 0.0, 0.45)));
                 let a = (GetTickCount64() % 1000) as f32 * 0.36;
                 let spin = self.arc(center, ART * r * 0.35, a, a + 270.0)?;
-                dc.DrawGeometry(&spin, white(0.9), r * 0.03, &self.round);
+                dc.DrawGeometry(&spin, token(ACCENT, 1.0), r * 0.03, &self.round);
             }
 
             // One dot per media session; the shown one is bright.
@@ -565,19 +623,37 @@ impl Renderer {
                 for i in 0..view.sessions {
                     let p = Vector2 { x: x0 + gap * i as f32, y: c + ART * r * 0.78 };
                     dc.FillEllipse(&circle(p, r * 0.03), solid(rgba(0.0, 0.0, 0.0, 0.45)));
-                    dc.FillEllipse(&circle(p, r * 0.018), white(if i == view.index { 0.95 } else { 0.4 }));
+                    dc.FillEllipse(&circle(p, r * 0.018), token(if i == view.index { TEXT } else { TEXT_DISABLED }, 1.0));
                 }
             }
 
-            // Track behind the toggles.
+            // The band between the progress and volume rings holds two sections: the toggles at the
+            // bottom, sized to fit them, and media in the rest, as equal segments with the hover overlay
+            // over a whole segment (an Astryx ButtonGroup). Every piece is separate: one GAP between pieces
+            // and between the band and each ring, and --radius-element corners.
+            let (gap, k) = (GAP * r, CORNER * r);
+            let (ri, ro) = ((PROGRESS + PROGRESS_W / 2.0 + GAP) * r, (VOLUME - VOLUME_W / 2.0 - GAP) * r);
+            // The piece is inset by `k`, then a round-joined stroke of 2k grows it back with rounded corners.
+            // Colors are opaque so the fill and the stroke don't double up where they overlap.
+            let piece = |a0: f32, a1: f32, color: D2D1_COLOR_F| -> Result<()> {
+                let g = self.ring_piece(center, ri + k, ro - k, a0, a1, gap + 2.0 * k)?;
+                dc.FillGeometry(&g, solid(color), None);
+                dc.DrawGeometry(&g, solid(color), 2.0 * k, &self.round);
+                Ok(())
+            };
+            for (h, a0, a1) in media() {
+                let enabled = match h {
+                    Hit::Play => view.can_play,
+                    Hit::Next => view.can_next,
+                    _ => view.can_prev,
+                };
+                piece(a0, a1, lighten(POPOVER, if enabled { glow(h) } else { 0.0 }))?;
+            }
             if shown_count() > 0 {
-                let spread = (shown_count() as f32 - 1.0) / 2.0 * TOGGLE_STEP + 13.0;
-                let band = self.arc(center, ORBIT * r, 90.0 - spread, 90.0 + spread)?;
-                dc.DrawGeometry(&band, white(0.06), BUTTON * r * 1.8, &self.round);
+                piece(90.0 - toggle_half(), 90.0 + toggle_half(), lighten(POPOVER, 0.0))?;
             }
 
-            let (ink, grey, blue) = (rgba(1.0, 1.0, 1.0, 0.9), rgba(1.0, 1.0, 1.0, 0.3), rgba(0.424, 0.706, 1.0, 1.0));
-            let accent = |a: f32| solid(rgba(0.424, 0.706, 1.0, a)); // #6CB4FF
+            let (ink, grey, blue) = (hex(TEXT, 1.0), hex(TEXT_DISABLED, 1.0), hex(ACCENT, 1.0));
             // shortcut: icon and arc geometries are still rebuilt per frame; cache them per layout if the spinner's cost shows up.
             for (h, a) in buttons() {
                 // Toggles: `Some(None)` = unavailable (grey), `Some(Some(true))` = off (slashed).
@@ -599,12 +675,12 @@ impl Renderer {
                 // A radio that's on, or a speaker/mic that's live, gets an accent disc, ring and icon.
                 let lit = matches!(h, Hit::Toggle(0..=3)) && slash == Some(Some(false));
                 let g = glow(h);
-                if g > 0.0 {
+                if g > 0.0 && matches!(h, Hit::Toggle(_)) {
                     dc.FillEllipse(&circle(p, BUTTON * r), white(g));
                 }
                 if lit {
-                    dc.FillEllipse(&circle(p, BUTTON * r), accent(0.20));
-                    dc.DrawEllipse(&circle(p, BUTTON * r - r * 0.004), accent(0.45), r * 0.008, None);
+                    dc.FillEllipse(&circle(p, BUTTON * r), token(ACCENT_MUTED, 0.25));
+                    dc.DrawEllipse(&circle(p, BUTTON * r - r * 0.004), token(ACCENT, 0.7), r * 0.008, None);
                 }
                 let u = if h == Hit::Play { r * 0.085 } else { r * 0.065 };
                 let h = if h == Hit::Play && view.playing { Hit::Body } else { h };
@@ -612,7 +688,7 @@ impl Renderer {
                 if let (Hit::Toggle(4), Some(b)) = (h, view.brightness.filter(|b| *b > 0.002)) {
                     // Brightness level: an arc around the sun, from 12 o'clock.
                     let level = self.arc(p, BUTTON * r * 0.92, 270.0, 270.0 + b.min(1.0) * 359.9)?;
-                    dc.DrawGeometry(&level, white(0.7), r * 0.012, &self.round);
+                    dc.DrawGeometry(&level, token(TEXT_SECONDARY, 1.0), r * 0.012, &self.round);
                 }
                 if slash == Some(Some(true)) {
                     // Muted or off: a slash across the icon.
@@ -623,7 +699,7 @@ impl Renderer {
 
             // Title pill under the disk; a dimmer placeholder when no track has been seen.
             {
-                let (title, alpha) = if view.title.is_empty() { ("Nothing playing", 0.55) } else { (view.title.as_str(), 0.95) };
+                let (title, color) = if view.title.is_empty() { ("Nothing playing", TEXT_SECONDARY) } else { (view.title.as_str(), TEXT) };
                 let (px, py) = (s * 0.04, s * 0.018);
                 let max = s * 0.94 - 2.0 * px;
                 let mut cache = self.title.borrow_mut();
@@ -639,9 +715,9 @@ impl Renderer {
                 let top = s + (height(self.size as i32) as f32 - s) * 0.45 - h / 2.0;
                 let rect = D2D_RECT_F { left: c - w / 2.0, top, right: c + w / 2.0, bottom: top + h };
                 let pill = D2D1_ROUNDED_RECT { rect, radiusX: h / 2.0, radiusY: h / 2.0 };
-                dc.FillRoundedRectangle(&pill, solid(rgba(0.07, 0.078, 0.086, 0.78)));
-                dc.DrawRoundedRectangle(&pill, white(0.10), 1.0, None);
-                let ink = solid(rgba(0.886, 0.886, 0.898, alpha)); // #E2E2E5
+                dc.FillRoundedRectangle(&pill, token(POPOVER, 0.92));
+                dc.DrawRoundedRectangle(&pill, token(BORDER, 0.12), 1.0, None);
+                let ink = token(color, 1.0);
                 dc.DrawTextLayout(Vector2 { x: rect.left + px, y: top + py }, layout, ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
 
@@ -735,6 +811,36 @@ impl Renderer {
         }
     }
 
+    /// Filled piece of the ring between radii `ri` and `ro` around `c`, clockwise from `a0` to `a1` degrees,
+    /// with each straight end pulled in by `gap / 2` so neighbors sit an even `gap` apart, not a wedge.
+    fn ring_piece(&self, c: Vector2, ri: f32, ro: f32, a0: f32, a1: f32, gap: f32) -> Result<ID2D1PathGeometry> {
+        let (di, dout) = ((gap / 2.0 / ri).asin().to_degrees(), (gap / 2.0 / ro).asin().to_degrees());
+        let (i0, o0, o1, i1) = (a0 + di, a0 + dout, a1 - dout, a1 - di);
+        let pt = |deg: f32, rad: f32| {
+            let (x, y) = polar(deg, rad);
+            Vector2 { x: c.x + x, y: c.y + y }
+        };
+        let arc = |deg: f32, rad: f32, span: f32, dir| D2D1_ARC_SEGMENT {
+            point: pt(deg, rad),
+            size: D2D_SIZE_F { width: rad, height: rad },
+            rotationAngle: 0.0,
+            sweepDirection: dir,
+            arcSize: if span > 180.0 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+        };
+        unsafe {
+            let g = self.factory.CreatePathGeometry()?;
+            let sink = g.Open()?;
+            sink.BeginFigure(pt(i0, ri), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt(o0, ro));
+            sink.AddArc(&arc(o1, ro, o1 - o0, D2D1_SWEEP_DIRECTION_CLOCKWISE));
+            sink.AddLine(pt(i1, ri));
+            sink.AddArc(&arc(i0, ri, i1 - i0, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(g.into())
+        }
+    }
+
     /// Open arc around `c`, clockwise on screen from `a0` to `a1` degrees.
     fn arc(&self, c: Vector2, rad: f32, a0: f32, a1: f32) -> Result<ID2D1PathGeometry> {
         let p = |a: f32| {
@@ -780,7 +886,12 @@ mod tests {
             assert_eq!(at(46.0, ORBIT), Hit::Toggle(4));
             assert_eq!(at(30.0, PROGRESS), Hit::Progress);
             assert_eq!(at(200.0, VOLUME), Hit::Volume);
-            assert_eq!(at(225.0, ORBIT), Hit::Body);
+            // Media segments press their button anywhere in the segment, down to the divider.
+            assert_eq!(at(215.0, ORBIT), Hit::Prev);
+            assert_eq!(at(240.0, 0.6), Hit::Play);
+            assert_eq!(at(320.0, 0.82), Hit::Next);
+            assert_eq!(at(10.0, 0.6), Hit::Next);
+            assert_eq!(at(170.0, 0.8), Hit::Prev);
             assert_eq!(hit(1.0, 1.0, size), Hit::None);
             let frac = |deg: f32| {
                 let (x, y) = polar(deg, PROGRESS * r);
@@ -796,7 +907,16 @@ mod tests {
             assert_eq!(at(112.0, ORBIT), Hit::Toggle(0));
             assert_eq!(at(90.0, ORBIT), Hit::Toggle(2));
             assert_eq!(at(68.0, ORBIT), Hit::Toggle(3));
-            assert_eq!(at(46.0, ORBIT), Hit::Body);
+            // The toggle section shrinks to 54°..126° and Next's segment grows into the freed space.
+            assert_eq!(at(46.0, ORBIT), Hit::Next);
+            assert_eq!(at(57.0, 0.6), Hit::Body);
+            // With no toggles, the three segments split the ring in 120° thirds, Play still on top.
+            set_toggles([false; 5]);
+            assert_eq!(at(270.0, ORBIT), Hit::Play);
+            assert_eq!(at(150.0, ORBIT), Hit::Prev);
+            assert_eq!(at(30.0, ORBIT), Hit::Next);
+            assert_eq!(at(95.0, 0.6), Hit::Prev);
+            assert_eq!(at(85.0, 0.6), Hit::Next);
             set_toggles([true; 5]);
         }
     }
